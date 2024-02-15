@@ -45,11 +45,10 @@
 // - You have to manually call -removePath: followed by -addPath: each time you receive a change notification.
 // - Callbacks are only on the main thread.
 
-
 #import <Foundation/Foundation.h>
 
-#include <sys/types.h>
 #include <sys/event.h>
+#include <sys/types.h>
 
 @class VDKQueue;
 
