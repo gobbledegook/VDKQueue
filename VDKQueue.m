@@ -42,6 +42,7 @@ NSString const* VDKQueueAccessRevocationNotification = @"VDKQueueAccessWasRevoke
 @property(atomic, copy, readonly) NSString* path;
 @property(atomic, assign, readonly) int watchedFD;
 @property(atomic, assign) u_int subscriptionFlags;
+@property (readonly) uintptr_t uniqueId;
 
 @end
 
@@ -49,6 +50,7 @@ NSString const* VDKQueueAccessRevocationNotification = @"VDKQueueAccessWasRevoke
 
 - (nullable instancetype)initWithPath:(NSString*)inPath andSubscriptionFlags:(u_int)flags
 {
+    static uintptr_t gUniqueID = 0; // assuming 64 bit, there should be no risk of wraparound issues
     self = [super init];
     if (self)
     {
@@ -59,6 +61,7 @@ NSString const* VDKQueueAccessRevocationNotification = @"VDKQueueAccessWasRevoke
             return nil;
         }
         _subscriptionFlags = flags;
+        _uniqueId = gUniqueID++;
     }
     return self;
 }
@@ -85,6 +88,8 @@ NSString const* VDKQueueAccessRevocationNotification = @"VDKQueueAccessWasRevoke
     NSMutableDictionary* _watchedPathEntries;
     /// Set to NO to cancel the thread that watches `_coreQueueFD` for kQueue events
     BOOL _keepWatcherThreadRunning;
+    /// unique id -> path entry (to avoid storing unsafe unretained pointers in the kevent struct)
+    NSMutableDictionary<NSNumber *, VDKQueuePathEntry *> *_pathMap;
 }
 @end
 
@@ -104,6 +109,7 @@ NSString const* VDKQueueAccessRevocationNotification = @"VDKQueueAccessWasRevoke
             return nil;
         }
         _watchedPathEntries = [[NSMutableDictionary alloc] init];
+        _pathMap = [[NSMutableDictionary alloc] init];
     }
     return self;
 }
@@ -146,11 +152,12 @@ NSString const* VDKQueueAccessRevocationNotification = @"VDKQueueAccessWasRevoke
         {
             struct timespec nullts = { 0, 0 };
             struct kevent ev;
-            EV_SET(&ev, pathEntry.watchedFD, EVFILT_VNODE, EV_ADD | EV_ENABLE | EV_CLEAR, flags, 0, (__bridge void*)pathEntry);
+            EV_SET(&ev, pathEntry.watchedFD, EVFILT_VNODE, EV_ADD | EV_ENABLE | EV_CLEAR, flags, 0, (void*)pathEntry.uniqueId);
 
             pathEntry.subscriptionFlags = flags;
 
             _watchedPathEntries[path] = pathEntry;
+            _pathMap[@(pathEntry.uniqueId)] = pathEntry;
             kevent(_coreQueueFD, &ev, 1, NULL, 0, &nullts);
 
             // Start the thread that fetches and processes our events if it's not already running.
@@ -180,23 +187,23 @@ NSString const* VDKQueueAccessRevocationNotification = @"VDKQueueAccessWasRevoke
 
     while (_keepWatcherThreadRunning)
     {
+      @autoreleasepool {
         int n = kevent(theFD, NULL, 0, &ev, 1, NULL);
         if (n <= 0 || ev.filter != EVFILT_VNODE || !ev.fflags)
         {
             continue;
         }
-        // The KEVENT can be sent back to us with a udata value that is NOT what we assigned to the queue.
-        // A KEVENT that does not have a VDKQueuePathEntry object attached as the udata parameter is not an event we registered for.
-        id pe = (__bridge id)(ev.udata);
-        if (![pe isKindOfClass:VDKQueuePathEntry.class])
+        uintptr_t uid = (uintptr_t)ev.udata;
+        VDKQueuePathEntry *pe;
+        @synchronized(self)
+        {
+            pe = _pathMap[@(uid)];
+        }
+        if (!pe)
         {
             continue;
         }
-        NSString* fpath = ((VDKQueuePathEntry*)pe).path;
-        if (!fpath)
-        {
-            continue;
-        }
+        NSString* fpath = pe.path;
 
         // Clear any old notifications
         [notesToPost removeAllObjects];
@@ -247,6 +254,7 @@ NSString const* VDKQueueAccessRevocationNotification = @"VDKQueueAccessWasRevoke
                 }
             }
         });
+      }
     }
 
 #if DEBUG_LOG_THREAD_LIFETIME
@@ -312,8 +320,13 @@ NSString const* VDKQueueAccessRevocationNotification = @"VDKQueueAccessWasRevoke
 
     @synchronized(self)
     {
+        VDKQueuePathEntry *entry = _watchedPathEntries[aPath];
         // Close the open file descriptor if we're watching it.
-        [_watchedPathEntries removeObjectForKey:aPath];
+        if (entry)
+        {
+            [_pathMap removeObjectForKey:@(entry.uniqueId)];
+            [_watchedPathEntries removeObjectForKey:aPath];
+        }
 
         if (_watchedPathEntries.count == 0)
         {
@@ -328,6 +341,7 @@ NSString const* VDKQueueAccessRevocationNotification = @"VDKQueueAccessWasRevoke
     {
         // Close all the open file descriptors for files we're watching.
         [_watchedPathEntries removeAllObjects];
+        [_pathMap removeAllObjects];
 
         [self shutdownWatcherThread];
     }
